@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a loudspeaker in its room and install a system-wide parametric EQ in PipeWire."""
+"""Measure a loudspeaker in its room and install a system-wide parametric EQ."""
 
 import argparse
 import functools
@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zlib
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,14 +22,16 @@ SWEEP_BAND = (20.0, 22000.0)
 FREQS = np.geomspace(20, 20000, 480)
 OCTAVE = np.log2(FREQS[1] / FREQS[0])  # spacing of FREQS in octaves
 CHANNELS = ("left", "right")
-CONFIG = Path.home() / ".config"
+WINDOWS = sys.platform == "win32"
+CONFIG = Path(os.environ["APPDATA"]) if WINDOWS else Path.home() / ".config"
 MIN_SNR_DB = 15
 MODAL_LIMIT_HZ = 300  # below: narrow filters allowed; above: broad filters only
-SLOTS = 16  # filters per channel in the PipeWire graph
+SLOTS = 16  # filters per channel in the running EQ
 Q_MIN, Q_MAX_LOW, Q_MAX_HIGH = 0.5, 8.0, 2.0
 
 
 # --- PipeWire ---------------------------------------------------------------
+# On Windows, roompeq_windows replaces these functions. See the end of this file.
 
 def nodes():
     """Properties of all PipeWire nodes, with the node state added."""
@@ -64,22 +67,69 @@ STREAM = ["--raw", "--format", "f32", "--rate", str(RATE), "-P", json.dumps(
      "node.dont-fallback": True, "node.dont-move": True})]
 
 
+class Recorder:
+    """Blocks of samples from one microphone."""
+
+    def __init__(self, name, size):
+        self.size = 4 * size
+        self.process = subprocess.Popen(
+            ["pw-cat", "--record", "--target", name, "--channels", "1", *STREAM, "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def read(self):
+        """The next block, or None after the end."""
+        data = self.process.stdout.read(self.size)
+        return np.frombuffer(data, "<f4") if len(data) == self.size else None
+
+    def close(self):
+        self.process.terminate()
+        self.process.wait()
+
+
+class Player:
+    """Plays samples with the axes time and channel on one output."""
+
+    def __init__(self, output, stereo):
+        self.file = tempfile.NamedTemporaryFile(suffix=".raw")
+        stereo.tofile(self.file.name)
+        self.process = subprocess.Popen(["pw-cat", "--playback", "--target", output,
+                                         "--channels", "2", *STREAM, self.file.name],
+                                        stderr=subprocess.DEVNULL)
+
+    def finished(self):
+        return self.process.poll() is not None
+
+    def close(self):
+        """Stop. True if everything was played."""
+        self.process.terminate()
+        self.process.wait()
+        self.file.close()
+        return self.process.returncode == 0
+
+
+def playing():
+    """Names of the applications that play sound now, on any output."""
+    return {n.get("application.name") or n["node.name"] for n in nodes()
+            if n.get("media.class") == "Stream/Output/Audio" and n["state"] == "running"
+            and "node.link-group" not in n}
+
+
+SETTLE = 0  # s, until changed controls have an effect
+
+
 class Microphone:
     """Records all the time, so that the level is visible also between the sweeps."""
     BLOCK = RATE // 20
 
     def __init__(self, name):
-        self.process = subprocess.Popen(
-            ["pw-cat", "--record", "--target", name, "--channels", "1", *STREAM, "-"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.recorder = Recorder(name, self.BLOCK)
         self.blocks = deque(maxlen=20 * 60)  # one minute
         self.peaks = deque(maxlen=20 * 60)
         self.count = 0
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
-        while len(data := self.process.stdout.read(4 * self.BLOCK)) == 4 * self.BLOCK:
-            block = np.frombuffer(data, "<f4")
+        while (block := self.recorder.read()) is not None:
             self.blocks.append(block)
             self.peaks.append(float(np.abs(block).max()))
             self.count += 1
@@ -99,8 +149,7 @@ class Microphone:
         return len(peaks) >= 20 and max(peaks[-20:]) <= 4 * np.percentile(peaks, 30) + 1e-5
 
     def close(self):
-        self.process.terminate()
-        self.process.wait()
+        self.recorder.close()
 
 
 # --- Measurement ------------------------------------------------------------
@@ -205,7 +254,7 @@ class Session:
         self.cal = str(Path(cal).resolve()) if cal else ""
         self.calibration = read_curve(cal) if cal else np.zeros(len(FREQS))
         self.seconds, self.level = seconds, level
-        installed = any(n["node.name"] == eq_name(output) for n in nodes())
+        installed = is_installed(output)
         self.running = live_controls(output)
         if (pair or (installed and bypass)) and not self.running.get("left_mix:Gain 1"):
             raise MeasureError("The EQ is off, or an older version installed it. "
@@ -235,27 +284,27 @@ class Session:
         if self.cancel.wait(seconds):
             raise MeasureError("Stopped.")
 
+    def switch(self, controls):
+        """Change the running EQ and wait until the change is audible."""
+        set_controls(self.output, controls)
+        self.pause(SETTLE)
+
     def play(self, sweep, channel, tail=3):
         """Play the sweep on one channel and return the recording."""
         stereo = np.zeros((len(sweep), 2), "<f4")
         stereo[:, channel] = sweep
         start = self.mic.count
-        with tempfile.NamedTemporaryFile(suffix=".raw") as file:
-            stereo.tofile(file.name)
-            player = subprocess.Popen(["pw-cat", "--playback", "--target", self.output,
-                                       "--channels", "2", *STREAM, file.name],
-                                      stderr=subprocess.DEVNULL)
-            try:
-                waited = 0
-                while player.poll() is None:
-                    self.pause(0.05)
-                    waited += 0.05
-                    if waited > len(sweep) / RATE + 15:
-                        raise MeasureError("The output does not play. Is it connected?")
-            finally:
-                player.terminate()
-                player.wait()
-        if player.returncode:
+        player, complete = Player(self.output, stereo), False
+        try:
+            waited = 0
+            while not player.finished():
+                self.pause(0.05)
+                waited += 0.05
+                if waited > len(sweep) / RATE + 15:
+                    raise MeasureError("The output does not play. Is it connected?")
+        finally:
+            complete = player.close()
+        if not complete:
             raise MeasureError("The output does not play. Is it connected?")
         self.pause(tail)
         if self.mic.count - start < (len(sweep) / RATE + tail - 0.5) * 20:
@@ -264,11 +313,8 @@ class Session:
 
     def prepare(self):
         """Wait until the hands are off the microphone and the room is quiet."""
-        playing = {n.get("application.name") or n["node.name"] for n in nodes()
-                   if n.get("media.class") == "Stream/Output/Audio" and n["state"] == "running"
-                   and "node.link-group" not in n}
-        if playing:
-            raise MeasureError(f"Pause the music first: {', '.join(sorted(playing))}")
+        if music := playing():
+            raise MeasureError(f"Pause the music first: {', '.join(sorted(music))}")
         self.status = "Hands off, please. Waiting for a quiet room ..."
         self.pause(1.5)
         for _ in range(80):
@@ -280,7 +326,7 @@ class Session:
         """Predict the level of the sweeps from short, quieter ones. Returns advice."""
         self.prepare()
         if self.states[0][2]:
-            set_controls(self.output, self.states[0][2])  # without EQ, the louder state
+            self.switch(self.states[0][2])  # without EQ, the louder state
         advice, mid = [], (FREQS > 100) & (FREQS < 10000)
         for c, name in enumerate(CHANNELS):
             for quieter in (20, 10):  # a second try, louder, if noise hides the first
@@ -315,7 +361,7 @@ class Session:
             del self.notes[key]
         for s, (_, eq_active, controls) in enumerate(self.states):
             if controls:
-                set_controls(self.output, controls)
+                self.switch(controls)
             for c, name in enumerate(CHANNELS):
                 problem, clipped = "", 0
                 for _ in range(3):
@@ -588,7 +634,7 @@ def load_measurement(path):
 
 
 def write_filters(path, filters, preamp):
-    """Equalizer APO and AutoEQ text format, which PipeWire reads directly."""
+    """Equalizer APO and AutoEQ text format."""
     lines = [f"Preamp: {preamp:.1f} dB"]
     lines += [f"Filter {i}: ON {kind} Fc {f:g} Hz Gain {g:.1f} dB Q {q:.2f}"
               for i, (kind, f, g, q) in enumerate(filters, 1)]
@@ -663,7 +709,9 @@ def plot(curves, path):
 # --- Installation -----------------------------------------------------------
 
 def eq_name(output):
-    return "roompeq-" + re.sub(r"[^A-Za-z0-9]+", "-", output)
+    name = "roompeq-" + re.sub(r"[^A-Za-z0-9]+", "-", output)
+    # Windows translates device names, and two of them may differ in other letters only.
+    return name if output.isascii() else f"{name}-{zlib.crc32(output.encode()):08x}"
 
 
 BIQUADS = {"PK": "bq_peaking", "LSC": "bq_lowshelf", "HSC": "bq_highshelf"}
@@ -738,6 +786,19 @@ def filter_chain(output, filters, preamp):
                                             "args": args}]}, indent=2) + "\n"
 
 
+def require_engine(output):
+    """Stop if nothing can filter the output. PipeWire always can."""
+
+
+def engine_note(output):
+    """A warning if there are filters that are not from roompeq."""
+    return ""
+
+
+def is_installed(output):
+    return any(n["node.name"] == eq_name(output) for n in nodes())
+
+
 def live_node(output):
     """The PipeWire object of the running EQ, or None."""
     dump = json.loads(subprocess.run(["pw-dump"], check=True, capture_output=True).stdout)
@@ -798,6 +859,8 @@ def install(args):
     conf = install_filters(output, (left, right), min(preamp_left, preamp_right))
     restart_service()
     print(f"The EQ is on for {output}. Configuration: {conf}")
+    if note := engine_note(output):
+        print(f"Note: {note}")
 
 
 def remove(args):
@@ -820,7 +883,7 @@ def devices(args):
         print(title)
         for n in nodes():
             if n.get("media.class") == media_class:
-                print(f'  {n["node.name"]}  ({n.get("node.description", "")})')
+                print(f'  {n["node.name"]}  ({n.get("node.description") or n.get("node.detail", "")})')
 
 
 def acoustics(args):
@@ -920,5 +983,12 @@ def main():
         sys.exit("\nStopped.")
 
 
+if WINDOWS and __name__ != "__main__":  # after everything that roompeq_windows imports from here
+    from roompeq_windows import (  # noqa: F401
+        SETTLE, Player, Recorder, engine_note, eq_files, install_filters, is_installed,
+        live_controls, nodes, playing, remove, require_engine, restart_service, set_controls)
+
+
 if __name__ == "__main__":
-    main()
+    from roompeq import main as imported_main  # the module that the other files also use
+    imported_main()

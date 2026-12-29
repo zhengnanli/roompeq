@@ -2,7 +2,6 @@
 
 import base64
 import curses
-import fcntl
 import io
 import json
 import os
@@ -12,10 +11,9 @@ import select
 import signal
 import struct
 import sys
-import termios
 import threading
 import time
-import tty
+import unicodedata
 from argparse import Namespace
 from dataclasses import asdict, replace
 from math import comb
@@ -25,6 +23,13 @@ import numpy as np
 
 import roompeq as rp
 import roompeq_acoustics as room
+
+if rp.WINDOWS:
+    import roompeq_windows as windows
+else:
+    import fcntl
+    import termios
+    import tty
 
 PRESETS = {  # tilt [dB per octave], bass shelf [dB], treble shelf [dB]
     "Flat": (0.0, 0.0, 0.0),
@@ -50,7 +55,7 @@ KEYS = [("Space", "EQ on/off"), ("L", "loudness match"), ("Tab", "channel"),
         ("\u2190\u2192\u2191\u2193", "settings"), ("R", "reset"), ("S", "save"), ("B", "blind test"),
         ("A", "room acoustics"),
         ("V", "before/after test"), ("M", "measure again, no EQ"), ("Q", "quit")]
-BLIND_KEYS = [("A", "hear EQ"), ("B", "hear no EQ"), ("X", "hear the unknown one"),
+BLIND_KEYS = [("A", "hear EQ"), ("B", "hear no EQ"), ("Space", "A/B"), ("X", "hear the unknown one"),
               ("1", "X is the EQ"), ("2", "X is no EQ"), ("Q", "stop the test")]
 
 
@@ -104,29 +109,45 @@ def braille(curves, width, height, low, high):
 
 class Terminal:
     """What the terminal can do. The answers come before curses starts."""
-    dark, images, background = True, False, "#000000"
+    dark, images, background = True, "", "#000000"  # images: "", "kitty" or "sixel"
+    cell = None  # width and height of a character in pixels, if the terminal tells it
 
     @classmethod
     def ask(cls):
-        """Ask for the background color and for image support (Kitty graphics protocol)."""
+        """Ask for the background color, the cell size and image support (Kitty or Sixel)."""
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             return
-        fd, answer = sys.stdin.fileno(), b""
-        before = termios.tcgetattr(fd)
-        try:
-            tty.setcbreak(fd)
-            # All terminals answer the last question, so the wait ends early.
-            os.write(sys.stdout.fileno(), b"\x1b]11;?\x1b\\"
-                     b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c")
-            while not re.search(rb"\x1b\[\?[\d;]*c", answer) and select.select([fd], [], [], 0.5)[0]:
-                answer += os.read(fd, 1024)
-        finally:
-            termios.tcsetattr(fd, termios.TCSANOW, before)
-        cls.images = b"i=31;OK" in answer
+        # All terminals answer the last question, so the wait ends early.
+        question = (b"\x1b]11;?\x1b\\\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\"
+                    + b"\x1b[16t" * rp.WINDOWS + b"\x1b[c")
+        answer = cls.answer(question, rb"\x1b\[\?([\d;]*)c")
+        attributes = re.search(rb"\x1b\[\?([\d;]*)c", answer)
+        if b"i=31;OK" in answer:
+            cls.images = "kitty"
+        elif rp.WINDOWS and attributes and b"4" in attributes[1].split(b";")[1:]:
+            cls.images = "sixel"
+        if size := re.search(rb"\x1b\[6;(\d+);(\d+)t", answer):
+            cls.cell = int(size[2]), int(size[1])
         if color := re.search(rb"rgb:(\w\w)\w*/(\w\w)\w*/(\w\w)", answer):
             rgb = [int(c, 16) for c in color.groups()]
             cls.background = "#%02x%02x%02x" % tuple(rgb)
             cls.dark = np.dot(rgb, (0.299, 0.587, 0.114)) < 128
+
+    @staticmethod
+    def answer(question, last):
+        """What the terminal answers, up to the pattern `last`."""
+        if rp.WINDOWS:
+            return windows.ask_terminal(question, last)
+        fd, answer = sys.stdin.fileno(), b""
+        before = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            os.write(sys.stdout.fileno(), question)
+            while not re.search(last, answer) and select.select([fd], [], [], 0.5)[0]:
+                answer += os.read(fd, 1024)
+        finally:
+            termios.tcsetattr(fd, termios.TCSANOW, before)
+        return answer
 
 
 # Validated for color vision deficiency on a dark and on a light background.
@@ -172,6 +193,29 @@ def put_keys(screen, y, x, keys):
         x = put(screen, y, x + 1, action, STYLE["dim"]) + 3
 
 
+def sixel(png):
+    """An image in the Sixel format, which has rows of six pixels and up to 256 colors."""
+    from PIL import Image  # a dependency of Matplotlib
+    image = Image.open(io.BytesIO(png)).convert("RGB").quantize(64, dither=Image.Dither.NONE)
+    pixels = np.asarray(image)
+    pixels = pixels[:len(pixels) // 6 * 6]  # a part of a row could scroll the window
+    colors = np.reshape(image.getpalette(), (-1, 3))
+    out = [b'\x1bP0;0q"1;1;%d;%d' % pixels.shape[::-1]]
+    out += [b"#%d;2;%d;%d;%d" % (i, *np.round(colors[i] / 2.55)) for i in np.unique(pixels)]
+    for top in range(0, len(pixels), 6):
+        band = pixels[top:top + 6]
+        lines = []
+        for color in np.unique(band):
+            codes = 63 + (1 << np.arange(6)) @ (band == color)
+            starts = np.flatnonzero(np.diff(codes, prepend=-1))
+            lengths = np.diff(starts, append=len(codes))
+            lines.append(b"#%d" % color + b"".join(
+                b"!%d%c" % (n, code) if n > 3 else b"%c" % code * n
+                for n, code in zip(lengths.tolist(), codes[starts].tolist())))
+        out.append(b"$".join(lines) + b"-" * (top + 6 < len(pixels)))
+    return b"".join(out) + b"\x1b\\"
+
+
 class Picture:
     """An image in the terminal. It is sent again only if its content changes."""
 
@@ -181,6 +225,8 @@ class Picture:
     @staticmethod
     def cell():
         """Width and height of a character cell in pixels."""
+        if rp.WINDOWS:
+            return Terminal.cell or (10, 20)
         rows, columns, x, y = struct.unpack(
             "HHHH", fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, bytes(8)))
         return (x / columns, y / rows) if x and y else (10, 20)
@@ -191,7 +237,12 @@ class Picture:
         if place == self.shown:
             return
         width, height = self.cell()
-        data = base64.b64encode(make(round(columns * width), round(rows * height), height))
+        png = make(round(columns * width), round(rows * height), height)
+        if Terminal.images == "sixel":
+            self.send(b"\x1b7\x1b[%d;%dH%s\x1b8" % (y + 1, x + 1, sixel(png)))
+            self.shown = place
+            return
+        data = base64.b64encode(png)
         parts = [data[i:i + 4096] for i in range(0, len(data), 4096)]
         out = b"\x1b7\x1b[%d;%dH" % (y + 1, x + 1)
         for i, part in enumerate(parts):
@@ -202,12 +253,19 @@ class Picture:
 
     def hide(self):
         if self.shown:
-            self.send(b"\x1b_Ga=d,d=I,i=7,q=2\x1b\\")
+            if Terminal.images == "sixel":  # erased characters also erase the image
+                y, x, columns, rows, *_ = self.shown
+                self.send(b"\x1b7" + b"".join(b"\x1b[%d;%dH\x1b[%dX" % (y + i + 1, x + 1, columns)
+                                              for i in range(rows)) + b"\x1b8")
+            else:
+                self.send(b"\x1b_Ga=d,d=I,i=7,q=2\x1b\\")
             self.shown = None
 
     @staticmethod
     def send(data):
         sys.stdout.flush()
+        if rp.WINDOWS:
+            return windows.send(data)
         while data:  # a terminal may accept only a part
             data = data[os.write(sys.stdout.fileno(), data):]
 
@@ -374,9 +432,19 @@ def draw_dots(screen, y, height, width, curves):
 
 def get_key(screen):
     try:
-        key = screen.getkey()
+        key = screen.get_wch() if rp.WINDOWS else screen.getkey()
     except curses.error:  # no key, or a new window size
         return ""
+    if rp.WINDOWS:
+        # An input method for Chinese or Japanese can send full-width letters and spaces.
+        key = (curses.keyname(key).decode() if isinstance(key, int)
+               else unicodedata.normalize("NFKC", key))
+        if key == "KEY_RESIZE":  # not automatic here
+            curses.resize_term(0, 0)
+            windows.send(b"\x1b[2J")  # curses does not know the parts of an old image
+            screen.clear()
+            return ""
+        key = {"\r": "\n", "PADENTER": "\n"}.get(key, key)
     return key if key.startswith("KEY_") else key.lower()
 
 
@@ -412,6 +480,7 @@ class MeasureScreen:
         self.level_ok = False  # the last task was a level check without a problem
         self.name = next((n["node.description"] for n in rp.nodes() if "node.description" in n
                           and n["node.name"] == session.mic_name), session.mic_name)
+        self.note = rp.engine_note(session.output)
 
     def start(self, task, position=None):
         def work():
@@ -493,6 +562,7 @@ class MeasureScreen:
         put(screen, 0, x + 2, self.name, STYLE["dim"])
         self.draw_meter(2, width)
         text, keys = self.instruction()
+        put(screen, 4, 1, self.note, STYLE["warning"])
         put(screen, 5, 1, "\u25b6 " + text, curses.A_BOLD | STYLE[
             "warning" if self.busy else "good" if self.level_ok else "eq"])
         put(screen, 6, 3, self.problem, curses.A_BOLD | STYLE["bad"])
@@ -574,6 +644,9 @@ def measure_command(args, pair):
             return None
         session = rp.Session(output, name, args.file, args.cal, args.seconds, args.level,
                              pair, not pair and args.bypass)
+        if rp.WINDOWS:
+            windows.on_close(lambda: session.running
+                             and rp.set_controls(session.output, session.running))
         return MeasureScreen(screen, session, args.positions).run() and session
 
     Terminal.ask()
@@ -615,6 +688,8 @@ class App:
 
     def start_eq(self):
         """Make sure that a live EQ runs, without a change of the sound."""
+        rp.require_engine(self.output)
+        self.message = rp.engine_note(self.output)
         _, left, right = rp.eq_files(self.output)
         self.was_installed = left.exists() and right.exists()
         filters, preamp = ([], []), 0.0
@@ -711,6 +786,9 @@ class App:
 
     def key(self, key):
         self.message = ""
+        if not key.isascii():
+            self.message = "An input method catches the keys. Switch it to English, often with Shift."
+            return True
         if self.blind:
             return self.blind_key(key)
         ready = self.design is not None and self.worker is None
@@ -756,6 +834,8 @@ class App:
 
     def blind_key(self, key):
         test = self.blind
+        if key == " ":
+            key = "b" if test["heard"] == "A" else "a"
         if key in ("a", "b", "x"):
             test["heard"] = key.upper()
             self.switch({"a": True, "b": False, "x": test["x"]}[key])
@@ -917,8 +997,11 @@ def run(args):
 
     def leave(*_):
         raise KeyboardInterrupt
-    for closed in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(closed, leave)
+    if rp.WINDOWS:
+        windows.on_close(app.stop_eq)
+    else:
+        for closed in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(closed, leave)
     try:
         curses.wrapper(app.loop)
     except KeyboardInterrupt:

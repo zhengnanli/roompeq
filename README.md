@@ -1,6 +1,6 @@
 # roompeq
 
-**Room correction for Linux, in your terminal.** Measure your speakers with a microphone,
+**Room correction for Linux and Windows, in your terminal.** Measure your speakers with a microphone,
 choose a target curve, and hear the corrected sound in all applications while the music
 plays.
 
@@ -31,8 +31,9 @@ with 10 filters per channel. The predicted RMS deviation from the target falls f
 - **Correct only what an EQ can correct.** Room resonances get precise cuts. Narrow
   cancellations stay as they are, because a boost there costs headroom and helps at one
   point only.
-- **Native to PipeWire.** The EQ belongs to one output, so headphones stay unchanged. It
-  runs in the filter service of PipeWire, starts at login, and one command removes it.
+- **Part of the system.** The EQ belongs to one output, so headphones stay unchanged. It
+  runs in the filter service of PipeWire or in Equalizer APO, starts at login, and one
+  command removes it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/acoustics-dark.png">
@@ -41,10 +42,13 @@ with 10 filters per channel. The predicted RMS deviation from the target falls f
 
 ## Quick start
 
-You need Linux with PipeWire and WirePlumber 0.5 (smart filters), Python 3.11 or newer, and a
-measurement microphone. An XLR microphone such as the Dayton Audio EMM-6 also needs an audio
-interface with 48 V phantom power. roompeq is developed on PipeWire 1.6.12 and WirePlumber
-0.5.21.
+A measurement needs a measurement microphone. An XLR microphone such as the Dayton Audio
+EMM-6 also needs an audio interface with 48 V phantom power.
+
+### Linux
+
+You need PipeWire and WirePlumber 0.5 (smart filters) and Python 3.11 or newer.
+roompeq is developed on PipeWire 1.6.12 and WirePlumber 0.5.21.
 
 ```sh
 git clone https://github.com/zhengnanli/roompeq && cd roompeq
@@ -54,12 +58,41 @@ roompeq measure before.npz --output Speakers --mic "Mono Input 1" --cal micropho
 roompeq tui before.npz                             # choose, listen, compare, save
 ```
 
+The pixel plots need a terminal with the Kitty graphics protocol, for example Ghostty or
+Kitty. Other terminals show the same curves with braille characters.
+
+### Windows
+
+You need Windows 10 or 11, 64-bit Python 3.11 or newer, and
+[Equalizer APO](https://sourceforge.net/projects/equalizerapo/), which filters the sound of
+all applications. Its installer asks for the outputs to filter: select your loudspeakers, and
+restart Windows. A measurement also works without Equalizer APO.
+
+```powershell
+git clone https://github.com/zhengnanli/roompeq; cd roompeq
+py -m pip install .
+py -m roompeq devices
+py -m roompeq measure before.npz --output "Speakers (Volt 2)" --mic "input 1" --cal microphone.txt
+py -m roompeq tui before.npz
+```
+
+- Each input of an audio interface is a microphone of its own in the list.
+- Windows Terminal 1.22 or newer shows the pixel plots (Sixel). Other terminals show braille
+  characters.
+- After its installation, the file `config.txt` of Equalizer APO contains a preamp of -6 dB and
+  an example that boosts the bass. They also apply, and roompeq shows a note. Delete them in
+  the Configuration Editor of Equalizer APO before you measure.
+- roompeq adds one `Include` line to `config.txt`. `remove` deletes it again.
+- Set the output to 48000 Hz in the sound settings. The filters are designed for this rate.
+- Programs that use ASIO or WASAPI exclusive mode go around Equalizer APO.
+- If roompeq is ended in the Task Manager, the EQ stays as it was at that moment. Start the
+  terminal interface again and press Q to return to the saved EQ.
+
+### Names and calibration
+
 A part of a device name is sufficient. Without `--mic`, a list appears. Without `--cal`, the
 microphone is assumed to be flat, and the treble correction is then less reliable:
 `--f-high 5000`, or the setting "Upper limit", leaves the treble as it is.
-
-The pixel plots need a terminal with the Kitty graphics protocol, for example Ghostty or
-Kitty. Other terminals show the same curves with braille characters.
 
 ## Terminal interface
 
@@ -83,12 +116,13 @@ press S. On exit, the last saved EQ is on.
 
 **Comparison.** The installed filter graph has two parallel paths, with and
 without filters. Space changes only two mixer gains, so there is no restart and
-no gap in the sound. An EQ usually changes the loudness, and listeners tend to
+no gap in the sound. On Windows, Equalizer APO loads the other path and fades to it
+within about 10 ms. An EQ usually changes the loudness, and listeners tend to
 prefer the louder of two sounds. The path without EQ is therefore attenuated to
 the same loudness.
 
 **Blind test.** In each of 12 trials, X is randomly the EQ or no EQ. Listen to A
-(EQ), B (no EQ) and X, then answer. The result appears after the last trial, with
+(EQ), B (no EQ) and X, then answer. Space switches between A and B. The result appears after the last trial, with
 the probability of the same or a better score by guessing. With 10 or more correct
 answers, the probability is below 0.05.
 
@@ -340,6 +374,8 @@ belong to the loudspeakers and the listening position.
 python3 test_roompeq.py
 ```
 
-The end-to-end test needs a running PipeWire session. It replaces the
+On Windows, also run `py test_roompeq_windows.py`. It replaces Equalizer APO, the room and
+the microphone by a simulation. The end-to-end test of `test_roompeq.py` runs only on Linux
+and needs a running PipeWire session. It replaces the
 loudspeaker, room and microphone by a convolver between virtual devices, so it
 makes no sound.

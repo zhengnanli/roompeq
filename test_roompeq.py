@@ -1,7 +1,9 @@
 """Tests. The end-to-end test runs a simulated room in PipeWire and is silent."""
 
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -134,10 +136,10 @@ class Offline(unittest.TestCase):
             self.session(record).measure_position(0)
 
     def test_curve_file(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
-            f.write("*1000Hz\t-39.9\n20\t-2.0\n1000\t0.0\n20000\t4.0\n")
-            f.flush()
-            gain = rp.read_curve(f.name)
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder, "curve.txt")
+            file.write_text("*1000Hz\t-39.9\n20\t-2.0\n1000\t0.0\n20000\t4.0\n")
+            gain = rp.read_curve(file)
         self.assertAlmostEqual(gain[0], -2)
         self.assertAlmostEqual(gain[-1], 4)
 
@@ -175,9 +177,46 @@ class Offline(unittest.TestCase):
 
     def test_filter_file_round_trip(self):
         filters = [("LSC", 105, 4.0, 0.7), ("PK", 1000, -3.5, 2.0)]
-        with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
-            rp.write_filters(f.name, filters, -4.0)
-            self.assertEqual(rp.read_filters(f.name), (filters, -4.0))
+        with tempfile.TemporaryDirectory() as folder:
+            rp.write_filters(Path(folder, "eq.txt"), filters, -4.0)
+            self.assertEqual(rp.read_filters(Path(folder, "eq.txt")), (filters, -4.0))
+
+    def test_sixel_image(self):
+        """The colors and the size of an image survive the Sixel format."""
+        from PIL import Image
+        pixels = np.zeros((14, 20, 3), "u1")
+        pixels[3:9, 5:] = 255, 0, 0
+        pixels[:, 2] = 0, 0, 255
+        png = io.BytesIO()
+        Image.fromarray(pixels).save(png, "png")
+        data = ui.sixel(png.getvalue()).decode()
+        width, height, body = re.fullmatch(r'\x1bP0;0q"1;1;(\d+);(\d+)(.*)\x1b\\', data, re.S).groups()
+        self.assertEqual((int(width), int(height)), (20, 12))  # complete rows of six pixels
+        colors, shown, row, x, color = {}, np.zeros((12, 20, 3)), 0, 0, 0
+        for name, rgb, count, code, end in re.findall(
+                r"#(\d+)((?:;\d+){4})?|(?:!(\d+))?([?-~])|([$-])", body):
+            if rgb:
+                colors[name] = [int(v) * 2.55 for v in rgb.split(";")[2:]]
+            elif name:
+                color = colors[name]
+            elif code:
+                for _ in range(int(count or 1)):
+                    for bit in range(6):
+                        if (ord(code) - 63) >> bit & 1:
+                            shown[row + bit, x] = color
+                    x += 1
+            else:
+                row, x = row + 6 * (end == "-"), 0
+        self.assertLess(np.abs(shown - pixels[:12]).max(), 3)
+
+    def test_keys_of_the_blind_test(self):
+        app, heard = ui.App.__new__(ui.App), []
+        app.blind = {"trial": 1, "correct": 0, "x": True, "heard": "A"}
+        app.switch = heard.append
+        for key in (" ", " ", "b", "x", "\u4e0d"):  # the last one is from an input method
+            app.key(key)
+        self.assertEqual(heard, [False, True, False, True])
+        self.assertIn("input method", app.message)
 
     def test_blind_test_probability(self):
         self.assertAlmostEqual(ui.chance(12, 12), 1 / 4096)
