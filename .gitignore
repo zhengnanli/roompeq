@@ -1,0 +1,8 @@
+__pycache__/
+*.egg-info/
+build/
+# Measurements and their results
+*.npz
+/*.png
+/*-left.txt
+/*-right.txt
