@@ -55,8 +55,9 @@ KEYS = [("Space", "EQ on/off"), ("L", "loudness match"), ("Tab", "channel"),
         ("\u2190\u2192\u2191\u2193", "settings"), ("R", "reset"), ("S", "save"), ("B", "blind test"),
         ("A", "room acoustics"),
         ("V", "before/after test"), ("M", "measure again, no EQ"), ("Q", "quit")]
-BLIND_KEYS = [("A", "hear EQ"), ("B", "hear no EQ"), ("Space", "A/B"), ("X", "hear the unknown one"),
-              ("1", "X is the EQ"), ("2", "X is no EQ"), ("Q", "stop the test")]
+BLIND_KEYS = [("1", "it is ON"), ("2", "it is OFF"), ("A", "compare with ON"),
+              ("B", "compare with OFF"), ("Space", "A/B"), ("X", "back to the unknown one"),
+              ("Q", "stop the test")]
 
 
 def adjust(settings, row, direction):
@@ -822,8 +823,8 @@ class App:
             self.save()
         elif key == "b":
             self.matched = True
-            self.blind = {"trial": 1, "correct": 0, "x": random.random() < 0.5, "heard": "A"}
-            self.switch(True)
+            self.blind = {"trial": 0, "correct": 0}
+            self.next_trial()
         elif key == "m":
             self.measure(pair=False)
         elif key == "v":
@@ -831,6 +832,11 @@ class App:
             self.switch(True)
             self.measure(pair=True)
         return True
+
+    def next_trial(self):
+        """Play the EQ or no EQ at random. The listener must say which one it is."""
+        self.blind |= {"trial": self.blind["trial"] + 1, "x": random.random() < 0.5, "heard": "X"}
+        self.switch(self.blind["x"])
 
     def blind_key(self, key):
         test = self.blind
@@ -842,14 +848,16 @@ class App:
         elif key in ("1", "2"):
             test["correct"] += (key == "1") == test["x"]
             if test["trial"] == TRIALS:
-                p = chance(test["correct"], TRIALS)
+                p, swapped = (chance(n, TRIALS) for n in (test["correct"], TRIALS - test["correct"]))
                 verdict = "audible difference" if p < 0.05 else "no audible difference shown"
+                if swapped < 0.05:
+                    p, verdict = swapped, "audible difference, but ON and OFF mixed up"
                 self.message = (f"{test['correct']} of {TRIALS} correct: {verdict} "
                                 f"(probability by guessing {p:.3f})")
                 self.blind = None
+                self.switch(self.on)
             else:
-                test |= {"trial": test["trial"] + 1, "x": random.random() < 0.5, "heard": "A"}
-            self.switch(True if self.blind else self.on)
+                self.next_trial()
         elif key == "q":
             self.blind, self.message = None, "The blind test stopped. No result."
             self.switch(self.on)
@@ -891,7 +899,8 @@ class App:
         if width < 130 and not self.blind:
             self.text(0, x + 2, f"{rp.CHANNELS[self.channel]} channel (Tab)", STYLE["dim"])
         if self.blind:
-            state, style = f" BLIND TEST: hearing {self.blind['heard']} ", STYLE["warning"]
+            heard = {"A": "A, EQ ON", "B": "B, EQ OFF", "X": "ON or OFF?"}[self.blind["heard"]]
+            state, style = f" BLIND TEST: {heard} ", STYLE["warning"]
         elif self.on:
             state, style = " \u25cf EQ ON ", STYLE["good"]
         else:
@@ -957,8 +966,9 @@ class App:
             return
         if self.blind:
             self.text(top, x, f"Trial {self.blind['trial']} of {TRIALS}", curses.A_BOLD)
-            self.text(top + 2, x, "Is X the EQ,")
-            self.text(top + 3, x, "or no EQ?")
+            self.text(top + 2, x, "Is the EQ", curses.A_BOLD)
+            self.text(top + 3, x, "1 ON or 2 OFF?", curses.A_BOLD)
+            self.text(top + 5, x, "Repeats are normal.", STYLE["dim"])
             return
         result = self.design
         self.text(top, x, f"RMS error, {'measured' if self.verified else 'predicted'}", STYLE["dim"])

@@ -174,6 +174,9 @@ class Offline(unittest.TestCase):
         flat = np.zeros((2, 480))
         self.assertAlmostEqual(rp.loudness_change(flat, flat - 4), -4)
         self.assertLess(abs(rp.loudness_change(flat, flat - 20 * (rp.FREQS < 40))), 0.3)
+        # The cut of a loud, narrow peak removes most of the energy, but little loudness.
+        peak = flat + 25 * np.exp(-(np.log2(rp.FREQS / 9000) / 0.15) ** 2)
+        self.assertLess(abs(rp.loudness_change(peak, flat - peak)), 3)
 
     def test_filter_file_round_trip(self):
         filters = [("LSC", 105, 4.0, 0.7), ("PK", 1000, -3.5, 2.0)]
@@ -211,12 +214,28 @@ class Offline(unittest.TestCase):
 
     def test_keys_of_the_blind_test(self):
         app, heard = ui.App.__new__(ui.App), []
-        app.blind = {"trial": 1, "correct": 0, "x": True, "heard": "A"}
+        app.blind, app.worker, app.design, app.on = None, None, object(), True
         app.switch = heard.append
-        for key in (" ", " ", "b", "x", "\u4e0d"):  # the last one is from an input method
+        app.key("b")
+        self.assertEqual(heard, [app.blind["x"]])  # a trial starts with the unknown one
+        for key in (" ", " ", "x", "\u4e0d"):  # the last one is from an input method
             app.key(key)
-        self.assertEqual(heard, [False, True, False, True])
+        self.assertEqual(heard[1:], [True, False, heard[0]])
         self.assertIn("input method", app.message)
+
+    def test_blind_test(self):
+        for skill, result in ((lambda on: on, "12 of 12 correct: audible difference (prob"),
+                              (lambda on: not on, "0 of 12 correct: audible difference, but ON"),
+                              (lambda on: True, "6 of 12 correct: no audible difference")):
+            app, heard = ui.App.__new__(ui.App), []
+            app.blind, app.worker, app.design, app.on = None, None, object(), True
+            app.switch = heard.append
+            with mock.patch("random.random", side_effect=[0.1, 0.9, 0.9, 0.1] * 3):
+                app.key("b")
+                while app.blind:
+                    app.key("1" if skill(heard[-1]) else "2")
+            self.assertEqual(heard, [True, False, False, True] * 3 + [True])
+            self.assertIn(result, app.message)
 
     def test_blind_test_probability(self):
         self.assertAlmostEqual(ui.chance(12, 12), 1 / 4096)

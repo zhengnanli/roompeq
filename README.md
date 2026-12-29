@@ -121,10 +121,12 @@ within about 10 ms. An EQ usually changes the loudness, and listeners tend to
 prefer the louder of two sounds. The path without EQ is therefore attenuated to
 the same loudness.
 
-**Blind test.** In each of 12 trials, X is randomly the EQ or no EQ. Listen to A
-(EQ), B (no EQ) and X, then answer. Space switches between A and B. The result appears after the last trial, with
-the probability of the same or a better score by guessing. With 10 or more correct
-answers, the probability is below 0.05.
+**Blind test.** Each of 12 trials plays the EQ or no EQ at random. Press 1 if you hear
+the EQ (ON), or 2 if you do not (OFF). To compare before you answer, A plays the EQ,
+B plays no EQ, Space switches between them, and X returns to the unknown one. The
+result appears after the last trial, with the probability of the same or a better
+score by guessing. With 10 or more correct answers, the probability is below 0.05.
+With 2 or fewer, you hear a difference but mix up ON and OFF.
 
 **Before and after test.** V, or the command `verify`, measures without and with
 the EQ at each position before the microphone moves. A difference between the two
@@ -324,11 +326,16 @@ frequency.
 ### Loudness match
 
 The program predicts the loudness difference for pink noise, which has equal power
-in each octave. $K(f)$ is the K-weighting of ITU-R BS.1770 in dB, and the sums include
-both channels and all logarithmically spaced frequencies:
+in each octave. The ear divides the sound into frequency bands and compresses each band
+before it adds them. The loudness of a band is therefore about its power to the 0.25, as
+in ISO 532-1. A sum of the energy would instead follow a few narrow peaks, and the EQ
+would sound louder after it cuts them. The sums include both channels and all
+logarithmically spaced frequencies:
 
-$$\Delta = 10\log_{10}\frac{\sum_i 10^{(M(f_i) + K(f_i) + G(f_i))/10}}{\sum_i 10^{(M(f_i) + K(f_i))/10}}$$
+$$\Delta = \frac{10}{0.25}\log_{10}\frac{\sum_i w_i 10^{0.25 (H(f_i) + G(f_i))/10}}{\sum_i w_i 10^{0.25 H(f_i)/10}}$$
 
+$H$ is the measured level minus the 80 phon contour, for the power in one auditory filter.
+The weight $w_i = f_i / \mathrm{ERB}(f_i)$ counts the auditory filters per octave, and
 $G$ is the total gain of the filters. The path without EQ plays at the preamplifier
 gain plus $\Delta$. Music with a different spectrum can leave a small difference.
 

@@ -480,19 +480,16 @@ def equal_loudness(phon):
     return np.interp(np.log(FREQS), np.log(f), 10 / alpha * np.log10(a) - transfer + 94)
 
 
-def k_weight(f):
-    """K-weighting of ITU-R BS.1770 in dB, from its filter coefficients at 48 kHz."""
-    z = np.exp(-2j * np.pi * f / RATE)
-    shelf = ((1.53512485958697 - 2.69169618940638 * z + 1.19839281085285 * z**2)
-             / (1 - 1.69065929318241 * z + 0.73248077421585 * z**2))
-    high_pass = (1 - 2 * z + z**2) / (1 - 1.99004745483398 * z + 0.99007225036621 * z**2)
-    return 20 * np.log10(np.abs(shelf * high_pass))
-
-
 def loudness_change(levels, gains):
-    """Change of the K-weighted level of pink noise in the room, in dB."""
-    power = 10 ** ((np.asarray(levels) + k_weight(FREQS)) / 10)  # equal power per octave
-    return 10 * np.log10(np.sum(power * 10 ** (np.asarray(gains) / 10)) / np.sum(power))
+    """Change of the loudness of pink noise in the room, in dB.
+
+    The ear compresses each of its frequency bands before it adds them. A narrow peak
+    therefore counts much less than in a sum of the energy.
+    """
+    width = erb(FREQS) / FREQS  # of one auditory filter, for equal power per octave
+    heard = np.asarray(levels) - equal_loudness(REFERENCE_PHON) + 10 * np.log10(width)
+    bands = 10 ** (0.25 * heard / 10) / width
+    return 40 * np.log10(np.sum(bands * 10 ** (0.25 * np.asarray(gains) / 10)) / np.sum(bands))
 
 
 @dataclass
